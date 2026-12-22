@@ -110,9 +110,15 @@ function parseCookies(req) {
   return out;
 }
 
-function makeCookie(name, value, { maxAge, httpOnly = true } = {}) {
+function isHttpsRequest(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https' || Boolean(req.socket && req.socket.encrypted);
+}
+
+function makeCookie(name, value, { maxAge, httpOnly = true, secure = false } = {}) {
   const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'SameSite=Lax'];
   if (httpOnly) parts.push('HttpOnly');
+  if (secure) parts.push('Secure');
   if (typeof maxAge === 'number') parts.push(`Max-Age=${maxAge}`);
   return parts.join('; ');
 }
@@ -268,17 +274,17 @@ function createServer({ dbPath, uploadsDir } = {}) {
     let cid = cookies[CLIENT_COOKIE];
     if (!cid || !/^[a-f0-9-]{16,64}$/i.test(cid)) {
       cid = crypto.randomUUID();
-      appendSetCookie(res, makeCookie(CLIENT_COOKIE, cid, { maxAge: 365 * 86400 }));
+      appendSetCookie(res, makeCookie(CLIENT_COOKIE, cid, { maxAge: 365 * 86400, secure: isHttpsRequest(req) }));
     }
     return cid;
   }
 
-  function issueSession(res, userId) {
+  function issueSession(req, res, userId) {
     const token = generateToken();
     const tokenHash = hashToken(token);
     const expiresAt = new Date(Date.now() + SESSION_DAYS * 86400_000).toISOString();
     db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(tokenHash, userId, expiresAt);
-    appendSetCookie(res, makeCookie(SESSION_COOKIE, token, { maxAge: SESSION_DAYS * 86400 }));
+    appendSetCookie(res, makeCookie(SESSION_COOKIE, token, { maxAge: SESSION_DAYS * 86400, secure: isHttpsRequest(req) }));
     return { expiresAt };
   }
 
@@ -460,7 +466,7 @@ function createServer({ dbPath, uploadsDir } = {}) {
       const info = db.prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)')
         .run(name, email, hashPassword(password), 'user');
       const userId = Number(info.lastInsertRowid);
-      issueSession(res, userId);
+      issueSession(req, res, userId);
 
       return sendJson(res, 201, {
         user: { id: userId, name, email, role: 'user' }
@@ -477,7 +483,7 @@ function createServer({ dbPath, uploadsDir } = {}) {
       if (!row || !verifyPassword(password, row.password_hash)) {
         return sendJson(res, 401, { error: 'Invalid email or password.' });
       }
-      issueSession(res, row.id);
+      issueSession(req, res, row.id);
       return sendJson(res, 200, {
         user: { id: row.id, name: row.name, email: row.email, role: row.role }
       });
@@ -487,7 +493,7 @@ function createServer({ dbPath, uploadsDir } = {}) {
       if (user) {
         db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(user.tokenHash);
       }
-      appendSetCookie(res, makeCookie(SESSION_COOKIE, '', { maxAge: 0 }));
+      appendSetCookie(res, makeCookie(SESSION_COOKIE, '', { maxAge: 0, secure: isHttpsRequest(req) }));
       return sendJson(res, 200, { ok: true });
     }
 
